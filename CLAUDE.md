@@ -68,6 +68,12 @@ Multi-step session handshake against `entrance-pay.kaspi.kz`:
 
 1. `POST /api/auth/init` — starts an entrance process, gets `processId`
 2. `POST /api/auth/send-phone` — submits phone number, triggers SMS OTP
+   - If the number has a Kaspi Pay login password, Kaspi shows a password screen instead
+     (`view.code = KPEnterLoginPassword`, `meta.sn = ViewEnterLoginPassword`). send-phone then returns
+     `passwordRequired: true, nextStep: "password"` and does not re-hit Kaspi on retry.
+   - `POST /api/auth/send-password` — submits `{ meta, data: { password } }` (same as Kaspi's web client);
+     `nextStep` is `otp` (go to verify-otp) or `finished` (credentials returned). Every entrance response's
+     `meta.sn` is remembered per session; `loggedFetch` masks `password` in logged bodies.
 3. `POST /api/auth/verify-otp` — verifies OTP; on success automatically runs `doFinish()` which:
    - Calls `/api/v1/kpentrance/finish` with an ECDSA-signed payload and ECDH public key
    - Completes ECDH key agreement to derive the vtoken shared secret

@@ -51,6 +51,22 @@ export const extractUserToken = (resp) => {
   return null;
 };
 
+// ─── Log redaction ───
+
+// Request bodies are dumped to stdout (→ docker logs / Loki). Never let a cashier's Kaspi login password
+// land there: mask any `password` key, at any depth, before printing.
+const SECRET_KEYS = new Set(['password']);
+
+export const redactSecrets = (value) => {
+  if (Array.isArray(value)) return value.map(redactSecrets);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => [k, SECRET_KEYS.has(k) ? '***' : redactSecrets(v)]),
+    );
+  }
+  return value;
+};
+
 // ─── Logged fetch wrapper ───
 
 export const loggedFetch = async (url, options = {}) => {
@@ -58,11 +74,14 @@ export const loggedFetch = async (url, options = {}) => {
   console.log(`\n>>> ${method} ${url}`);
   if (options.headers) console.log('>>> Headers:', JSON.stringify(options.headers, null, 2));
   if (options.body) {
+    let parsed;
     try {
-      console.log('>>> Body:', JSON.parse(options.body));
+      parsed = JSON.parse(options.body);
     } catch {
-      console.log('>>> Body:', options.body);
+      parsed = undefined;
     }
+    // A body that is not JSON is never printed raw: it could carry a secret we cannot locate.
+    console.log('>>> Body:', parsed === undefined ? `[non-JSON body, ${options.body.length} chars]` : redactSecrets(parsed));
   }
 
   const resp = await fetch(url, options);

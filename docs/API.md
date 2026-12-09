@@ -14,6 +14,7 @@ Kaspi POS Automation предоставляет REST API для работы с 
 - [Auth — Авторизация](#auth--авторизация)
   - [POST /api/auth/init](#post-apiauthinit)
   - [POST /api/auth/send-phone](#post-apiauthsend-phone)
+  - [POST /api/auth/send-password](#post-apiauthsend-password)
   - [POST /api/auth/verify-otp](#post-apiauthverify-otp)
   - [POST /api/auth/session](#post-apiauthsession)
   - [POST /api/auth/logout](#post-apiauthlogout)
@@ -135,6 +136,42 @@ curl -X POST http://localhost:3000/api/auth/send-phone \
   "body": { ... }
 }
 ```
+
+**Номер с паролем Kaspi Pay.** Если для номера в Kaspi Pay установлен пароль входа, Kaspi вместо SMS
+запрашивает пароль. Ответ тогда `success: false`, но это не ошибка: следующий шаг — `/api/auth/send-password`.
+Повторный `send-phone` в этом состоянии не уходит в Kaspi (Kaspi воспринял бы его как пустой пароль, `PasswordIsEmpty`).
+
+```json
+{
+  "success": false,
+  "passwordRequired": true,
+  "nextStep": "password",
+  "processId": "abc123-...",
+  "view": "KPEnterLoginPassword",
+  "errorCode": "PasswordRequired"
+}
+```
+
+---
+
+### `POST /api/auth/send-password`
+
+Отправка пароля Kaspi Pay — только если `send-phone` вернул `passwordRequired: true`.
+Пароль не пишется в логи (маскируется как `***`).
+
+| Поле | Тип | Обязательный | Описание |
+|---|---|---|---|
+| `password` | `string` | ✅ | Пароль входа Kaspi Pay |
+| `processId` | `string` | ✅ | ID процесса из `/api/auth/init` |
+
+**Ответ** — поле `nextStep`:
+
+- `"otp"` — пароль принят, Kaspi отправил SMS → `/api/auth/verify-otp`.
+- `"finished"` — Kaspi сразу принял устройство; в ответе данные сессии, как у `verify-otp`.
+- `success: false` + `errorCode`/`errorMessage` — пароль не принят (например, неверный или аккаунт временно заблокирован).
+  При `nextStep: "password"` можно повторить с тем же `processId`.
+
+`409` — Kaspi сейчас не ждёт пароль (сначала вызовите `send-phone`).
 
 ---
 
@@ -682,6 +719,7 @@ if (!verifySignature(rawBody, sig, 'your-webhook-secret')) {
 ```
 1. POST /api/auth/init              → получить processId
 2. POST /api/auth/send-phone        → отправить SMS
+   (2b. POST /api/auth/send-password — если send-phone вернул passwordRequired)
 3. POST /api/auth/verify-otp        → подтвердить код → получить tokenSN + vtokenSecret
 
 4. POST /api/qr/create              → создать QR для оплаты

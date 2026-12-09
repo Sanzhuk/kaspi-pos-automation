@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 // Set TOKEN_SECRET_KEY before importing (helpers imports from crypto via config chain)
 process.env.TOKEN_SECRET_KEY = 'a'.repeat(64);
 
-const { generateUUID, nowISO, entranceCookie, extractUserToken, normalizePhone } = await import('../src/helpers.js');
+const { generateUUID, nowISO, entranceCookie, extractUserToken, normalizePhone, redactSecrets } =
+  await import('../src/helpers.js');
 
 describe('generateUUID', () => {
   it('should return an uppercase UUID', () => {
@@ -93,5 +94,22 @@ describe('normalizePhone', () => {
   it('should return other inputs as bare digits', () => {
     assert.equal(normalizePhone('700 123'), '700123');
     assert.equal(normalizePhone(undefined), '');
+  });
+});
+
+describe('redactSecrets', () => {
+  it('masks password at any depth and leaves other fields alone', () => {
+    const body = { meta: { pId: 'p1', sn: 'ViewEnterLoginPassword' }, data: { password: 'hunter22' }, actType: 'Success' };
+    assert.deepEqual(redactSecrets(body), {
+      meta: { pId: 'p1', sn: 'ViewEnterLoginPassword' },
+      data: { password: '***' },
+      actType: 'Success',
+    });
+    assert.equal(body.data.password, 'hunter22', 'input must not be mutated');
+  });
+
+  it('handles arrays and primitives', () => {
+    assert.deepEqual(redactSecrets([{ password: 'x' }, 1, null]), [{ password: '***' }, 1, null]);
+    assert.equal(redactSecrets('plain'), 'plain');
   });
 });

@@ -17,6 +17,33 @@ const router = Router();
 // In-flight auth sessions keyed by processId (temporary, cleared after finish)
 const authSessions = new Map();
 
+// Kaspi's entrance API is a server-driven state machine: every response carries `meta.sn`, the screen
+// the process now waits on, and the next request must echo that `meta` back. Remember it per session.
+const rememberStep = (session, body) => {
+  if (body?.meta?.sn) session.stepName = body.meta.sn;
+};
+
+// Phones that have a Kaspi Pay login password set get a password screen after the phone number,
+// instead of an SMS. Seen on prod 2026-12-09: view.code "KPEnterLoginPassword", meta.sn "ViewEnterLoginPassword".
+const PASSWORD_STEP = 'ViewEnterLoginPassword';
+const isPasswordStep = (body) =>
+  body?.view?.code === 'KPEnterLoginPassword' || body?.view?.code === 'EnterLoginPassword' || body?.meta?.sn === PASSWORD_STEP;
+
+const isOtpStep = (body) => body?.view?.code === 'EnterOtp';
+
+// Kaspi accepted the credentials and the device can be registered → run /kpentrance/finish.
+const isReadyToFinish = (body) => body?.data?.type === 'kpDeviceRegistration' || body?.view?.code === 'KPMobileCall';
+
+// Kaspi puts the reason for a decline in the on-open alarm (version/system gates) or an error object.
+const kaspiError = (body) => {
+  const err = body?.view?.onOpenAlarm?.error || body?.error || body?.data?.error || null;
+  if (!err) return { errorCode: undefined, errorMessage: body?.data?.desc };
+  return {
+    errorCode: err.code,
+    errorMessage: [err.label, err.desc || err.description].filter(Boolean).join(' ') || body?.data?.desc,
+  };
+};
+
 // ═══════════════════════════════════════════════════
 //  Step 1 — Init entrance (get processId)
 // ═══════════════════════════════════════════════════
@@ -57,6 +84,7 @@ router.post('/init', async (req, res) => {
     if (ut) session.userToken = ut;
 
     const body = await resp.json();
+    rememberStep(session, body);
     if (body.meta?.pId) {
       session.processId = body.meta.pId;
       authSessions.set(session.processId, session);
@@ -86,6 +114,20 @@ router.post('/send-phone', async (req, res) => {
   const session = authSessions.get(processId);
   if (!session) return res.status(400).json({ error: 'Unknown processId. Call /api/auth/init first' });
 
+  // Re-sending the phone while Kaspi waits for a password is read by Kaspi as an empty password
+  // ("PasswordIsEmpty"). Answer from state instead of hitting Kaspi again.
+  if (session.stepName === PASSWORD_STEP && session.phoneNumber === phoneNumber) {
+    return res.json({
+      success: false,
+      passwordRequired: true,
+      nextStep: 'password',
+      processId: session.processId,
+      view: 'KPEnterLoginPassword',
+      errorCode: 'PasswordRequired',
+      errorMessage: 'Kaspi requests the Kaspi Pay login password for this number. Call /api/auth/send-password.',
+    });
+  }
+
   session.phoneNumber = phoneNumber;
 
   try {
@@ -107,22 +149,113 @@ router.post('/send-phone', async (req, res) => {
     if (ut) session.userToken = ut;
 
     const body = await resp.json();
-    const smsSent = body.view?.code === 'EnterOtp';
+    rememberStep(session, body);
+    const smsSent = isOtpStep(body);
+    const passwordRequired = !smsSent && isPasswordStep(body);
 
     // Surface WHY Kaspi declined so callers can tell a phone-input rejection (fixable by the user) from a
     // system/config block that is NOT about the phone — e.g. OldVersionToUpdate (app version below Kaspi's
-    // minimum). Kaspi puts the reason in the on-open alarm (version/system gates) or an error object (phone).
-    const kaspiErr =
-      body.view?.onOpenAlarm?.error || body.error || body.data?.error || null;
-    const errorCode = smsSent ? undefined : kaspiErr?.code;
-    const errorMessage = smsSent
-      ? undefined
-      : kaspiErr?.label || kaspiErr?.desc || kaspiErr?.description || body.data?.desc;
+    // minimum). A password screen is not a failure: the caller must collect the password next.
+    let errorCode;
+    let errorMessage;
+    if (passwordRequired) {
+      errorCode = 'PasswordRequired';
+      errorMessage = 'Kaspi requests the Kaspi Pay login password for this number. Call /api/auth/send-password.';
+    } else if (!smsSent) {
+      ({ errorCode, errorMessage } = kaspiError(body));
+    }
 
     res.json({
       success: smsSent,
+      passwordRequired,
+      nextStep: smsSent ? 'otp' : passwordRequired ? 'password' : undefined,
       processId: session.processId,
       desc: body.data?.desc,
+      view: body.view?.code,
+      errorCode,
+      errorMessage,
+      body,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ═══════════════════════════════════════════════════
+//  Step 2b — Submit Kaspi Pay login password (only when send-phone returned passwordRequired)
+// ═══════════════════════════════════════════════════
+//
+// Mirrors entrance-pay.kaspi.kz's own KPEnterLoginPasswordPage: it posts the current `meta` back with
+// `{ data: { password }, actType: 'Success' }`. Kaspi then either asks for an SMS code (→ /verify-otp)
+// or accepts the device straight away (→ finish runs here and credentials are returned).
+
+router.post('/send-password', async (req, res) => {
+  const { processId, password } = req.body || {};
+  if (!processId) return res.status(400).json({ error: 'processId required (from /api/auth/init)' });
+  if (typeof password !== 'string' || !password.length) {
+    return res.status(400).json({ error: 'password required' });
+  }
+
+  const session = authSessions.get(processId);
+  if (!session) return res.status(400).json({ error: 'Unknown processId. Call /api/auth/init first' });
+  if (session.stepName !== PASSWORD_STEP) {
+    return res.status(409).json({
+      error: `Kaspi is not waiting for a password (current step: ${session.stepName || 'unknown'}). Call /api/auth/send-phone first`,
+    });
+  }
+
+  try {
+    const resp = await loggedFetch(`${KASPI_ENTRANCE_URL}/api/v1/entrance/step`, {
+      method: 'POST',
+      headers: {
+        ...ENTRANCE_HEADERS_BASE,
+        Referer: `${KASPI_ENTRANCE_URL}/process/enter-login-password?pId=${session.processId}`,
+        Cookie: entranceCookie(session.userToken),
+      },
+      body: JSON.stringify({
+        meta: { pId: session.processId, sn: PASSWORD_STEP },
+        data: { password },
+        actType: 'Success',
+      }),
+    });
+
+    const ut = extractUserToken(resp);
+    if (ut) session.userToken = ut;
+
+    const body = await resp.json();
+    rememberStep(session, body);
+
+    if (isReadyToFinish(body)) {
+      const finishResult = await doFinish(session);
+      authSessions.delete(processId);
+      return res.json({
+        success: true,
+        processId: session.processId,
+        nextStep: 'finished',
+        step: 'finished',
+        message: 'Password accepted and finish completed',
+        ...finishResult,
+      });
+    }
+
+    if (isOtpStep(body)) {
+      session.passedPassword = true;
+      return res.json({
+        success: true,
+        processId: session.processId,
+        nextStep: 'otp',
+        view: body.view?.code,
+        desc: body.data?.desc,
+      });
+    }
+
+    // Wrong password, temporary block (AccountTemporaryBlocked), etc. Kaspi keeps the process on the
+    // password screen after a plain "wrong password" alarm, so the caller may retry with the same processId.
+    const { errorCode, errorMessage } = kaspiError(body);
+    res.json({
+      success: false,
+      processId: session.processId,
+      nextStep: session.stepName === PASSWORD_STEP ? 'password' : undefined,
       view: body.view?.code,
       errorCode,
       errorMessage,
@@ -154,7 +287,9 @@ router.post('/verify-otp', async (req, res) => {
         Cookie: entranceCookie(session.userToken),
       },
       body: JSON.stringify({
-        meta: { pId: session.processId, sn: 'ViewEnterOtp' },
+        // The plain SMS flow keeps the long-standing 'ViewEnterOtp'; after a password step, echo whatever
+        // screen name Kaspi reported, as its web client does.
+        meta: { pId: session.processId, sn: (session.passedPassword && session.stepName) || 'ViewEnterOtp' },
         data: { userOtp: otp, inputType: 'auto' },
         actType: 'Success',
       }),
@@ -164,8 +299,9 @@ router.post('/verify-otp', async (req, res) => {
     if (ut) session.userToken = ut;
 
     const body = await resp.json();
+    rememberStep(session, body);
 
-    if (body.data?.type === 'kpDeviceRegistration' || body.view?.code === 'KPMobileCall') {
+    if (isReadyToFinish(body)) {
       // OTP verified — automatically call finish
       const finishResult = await doFinish(session);
       authSessions.delete(processId);
